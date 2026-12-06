@@ -1,8 +1,18 @@
 name: Re-spin Containers Conditionally
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '0 5 * * *'
   workflow_dispatch:
+    inputs:
+      image:
+        description: Image reference to check (optional; requires dry run)
+        required: false
+        type: string
+      dry_run:
+        description: Check for updates without dispatching a container respin
+        required: true
+        default: true
+        type: boolean
 
 jobs:
   check-containers:
@@ -15,3 +25,5 @@ jobs:
       - run: .github/scripts/check-cve-updates-for-keycloak-image.sh
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.image }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}

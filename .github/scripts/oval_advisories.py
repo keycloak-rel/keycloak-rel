@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-Lists the Red Hat security advisories (RHSA, from the OVAL feed) that are fixed by the package upgrades
-available for a container image.
+Lists CVEs fixed by available package upgrades, filtered by each CVE's Red Hat severity.
 
 Usage: oval_advisories.py <rootfs> <installed-file> <upgrades-file>
 
@@ -9,7 +8,7 @@ Usage: oval_advisories.py <rootfs> <installed-file> <upgrades-file>
   installed-file  output of: rpm -qa --qf '%{NAME}\t%|EPOCH?{%{EPOCH}}:{0}|\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'
   upgrades-file   the new package lines printed by microdnf, e.g. "glibc-2.34-290.el9_9.x86_64  ubi-9-baseos-rpms  1.2 MB"
 
-Prints one title per advisory that applies to the installed packages but no longer applies once the upgrades are installed.
+Prints each fixed CVE at Moderate or higher with the RHSA titles that reference it.
 
 How the OVAL feed is structured (simplified):
   definition  one per advisory, with a tree of criteria (AND / OR) whose leaves are criterions
@@ -17,15 +16,20 @@ How the OVAL feed is structured (simplified):
   test        "package X (object) must be older than version Y (state)"
 """
 import bz2
+import json
 import re
 import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import namedtuple
+from urllib.parse import urlencode
 
 from rpmvercmp import compare_evr
 
 Feed = namedtuple("Feed", "objects states tests definitions")
+UPDATE_LINE = re.compile(
+    r"^\s*\S+-[^-\s]+-[^-\s]+\.[A-Za-z0-9_]+\s+\S+-rpms\s+\d+(?:\.\d+)?\s+\S+\s*$"
+)
 
 
 def local_name(tag):
@@ -41,6 +45,46 @@ def read_installed(path):
             name, epoch, version, release, arch = line.split("\t")
             packages.setdefault(name, []).append((epoch, version, release, arch))
     return packages
+
+
+def release_major(rootfs):
+    """Returns the numeric major version from the image's os-release file."""
+    with open(f"{rootfs}/usr/lib/os-release") as stream:
+        values = dict(line.strip().split("=", 1) for line in stream if "=" in line)
+    version = values["VERSION_ID"].strip('"')
+    match = re.fullmatch(r"(\d+)(?:\.\d+)*", version)
+    if not match:
+        raise ValueError(f"Invalid VERSION_ID in image os-release: {version!r}")
+    return match.group(1)
+
+
+def parse_upgrade_output(output):
+    """Extracts validated package rows from microdnf's 'Upgrading' section."""
+    in_upgrading = False
+    section_found = False
+    upgrades = []
+    for line in output.splitlines():
+        if not in_upgrading:
+            if line.strip() == "Upgrading:":
+                if section_found:
+                    raise ValueError("microdnf output contains multiple Upgrading sections")
+                in_upgrading = True
+                section_found = True
+            continue
+        if line and not line[0].isspace():
+            break
+        if not line.strip() or line.strip().startswith("replacing "):
+            continue
+        if not UPDATE_LINE.fullmatch(line):
+            raise ValueError(f"Unexpected line in microdnf Upgrading section: {line!r}")
+        upgrades.append(line.strip())
+    if not section_found:
+        if re.search(r"^Nothing to do\.$", output, re.MULTILINE):
+            return []
+        raise ValueError("microdnf output contains neither an Upgrading section nor 'Nothing to do.'")
+    if not upgrades:
+        raise ValueError("microdnf Upgrading section contains no package rows")
+    return upgrades
 
 
 def apply_upgrades(installed, upgrade_lines):
@@ -65,10 +109,14 @@ def apply_upgrades(installed, upgrade_lines):
 
 def download_feed(rootfs):
     """Downloads the OVAL feed for the RHEL major version of the image."""
-    values = dict(line.strip().split("=", 1) for line in open(f"{rootfs}/usr/lib/os-release") if "=" in line)
-    major = values["VERSION_ID"].strip('"').split(".")[0]
+    major = release_major(rootfs)
     url = f"https://security.access.redhat.com/data/oval/v2/RHEL{major}/rhel-{major}.oval.xml.bz2"
-    return ET.fromstring(bz2.decompress(urllib.request.urlopen(url).read()))
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            compressed = response.read()
+        return ET.fromstring(bz2.decompress(compressed))
+    except (OSError, EOFError, ET.ParseError) as error:
+        raise RuntimeError(f"Unable to download or parse Red Hat OVAL feed {url}: {error}") from error
 
 
 def parse_feed(root):
@@ -131,24 +179,85 @@ def criteria_match(feed, criteria, packages):
 
 
 def applicable_advisories(feed, packages):
-    """Returns the titles of all advisories that apply to the given packages."""
-    titles = []
+    """Returns applicable advisory titles mapped to the CVEs they address."""
+    advisories = {}
     for definition in feed.definitions:
         criteria = next((c for c in definition if local_name(c.tag) == "criteria"), None)
         if criteria is not None and criteria_match(feed, criteria, packages) is True:
             metadata = next(c for c in definition if local_name(c.tag) == "metadata")
-            titles.append(next(c.text for c in metadata if local_name(c.tag) == "title"))
-    return titles
+            title = next(c.text for c in metadata if local_name(c.tag) == "title")
+            cves = {
+                reference.get("ref_id")
+                for reference in metadata
+                if local_name(reference.tag) == "reference"
+                and reference.get("source") == "CVE"
+                and reference.get("ref_id")
+            }
+            if cves:
+                advisories.setdefault(title, set()).update(cves)
+    return advisories
+
+
+def fixed_advisory_cves(installed_advisories, upgraded_advisories):
+    """Returns CVEs removed from each applicable advisory by the available upgrades."""
+    fixed = {}
+    for title, cves in installed_advisories.items():
+        for cve in cves - upgraded_advisories.get(title, set()):
+            fixed.setdefault(cve, set()).add(title)
+    return fixed
+
+
+def fetch_medium_plus_cve_severities(cves):
+    """Returns Red Hat's Medium-equivalent-or-higher severity for the specified CVEs."""
+    severities = {}
+    cve_ids = sorted(cves)
+    for severity in ("moderate", "important", "critical"):
+        for offset in range(0, len(cve_ids), 50):
+            query = urlencode({"ids": ",".join(cve_ids[offset:offset + 50]), "severity": severity})
+            url = f"https://access.redhat.com/hydra/rest/securitydata/cve.json?{query}"
+            try:
+                request = urllib.request.Request(url, headers={"User-Agent": "keycloak-rel-cve-check"})
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    records = json.loads(response.read())
+            except (OSError, EOFError, json.JSONDecodeError) as error:
+                raise RuntimeError(f"Unable to retrieve Red Hat CVE severity data from {url}: {error}") from error
+            if not isinstance(records, list):
+                raise RuntimeError(f"Unexpected response from Red Hat CVE severity API: {url}")
+            for record in records:
+                if not isinstance(record, dict) or not isinstance(record.get("CVE"), str):
+                    raise RuntimeError(f"Unexpected CVE record from Red Hat severity API: {url}")
+                if record["CVE"] not in cves or record.get("severity", "").lower() != severity:
+                    raise RuntimeError(f"Unexpected CVE severity record from Red Hat API: {record!r}")
+                severities[record["CVE"]] = severity.title()
+    return severities
 
 
 def main(rootfs, installed_file, upgrades_file):
     installed = read_installed(installed_file)
     upgraded = apply_upgrades(installed, open(upgrades_file).read().splitlines())
     feed = parse_feed(download_feed(rootfs))
-    fixed = set(applicable_advisories(feed, installed)) - set(applicable_advisories(feed, upgraded))
-    for title in sorted(fixed):
-        print(title)
+    installed_advisories = applicable_advisories(feed, installed)
+    upgraded_advisories = applicable_advisories(feed, upgraded)
+    fixed = fixed_advisory_cves(installed_advisories, upgraded_advisories)
+    severities = fetch_medium_plus_cve_severities(fixed)
+    for cve in sorted(severities):
+        titles = ", ".join(sorted(fixed[cve]))
+        print(f"{cve} (CVE severity: {severities[cve]}): {titles}")
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    if len(sys.argv) == 3 and sys.argv[1] == "--release-major":
+        print(release_major(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--parse-updates":
+        try:
+            with open(sys.argv[2]) as stream:
+                print("\n".join(parse_upgrade_output(stream.read())))
+        except ValueError as error:
+            raise SystemExit(f"ERROR: {error}") from error
+    elif len(sys.argv) == 4:
+        main(*sys.argv[1:])
+    else:
+        raise SystemExit(
+            "Usage: oval_advisories.py <rootfs> <installed-file> <upgrades-file> "
+            "| --release-major <rootfs> | --parse-updates <microdnf-output>"
+        )
