@@ -251,7 +251,8 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "--parse-updates":
         try:
             with open(sys.argv[2]) as stream:
-                print("\n".join(parse_upgrade_output(stream.read())))
+                for upgrade in parse_upgrade_output(stream.read()):
+                    print(upgrade)
         except ValueError as error:
             raise SystemExit(f"ERROR: {error}") from error
     elif len(sys.argv) == 4:
