@@ -23,8 +23,6 @@ on:
         default: 0
         type: string
     secrets:
-      GH_TOKEN:
-        required: true
       QUAY_USERNAME:
         required: true
       QUAY_TOKEN:
@@ -39,24 +37,27 @@ defaults:
     shell: bash
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    # Builds without registry credentials; the scan and the release use the archive built here.
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
 
     steps:
-      - name: Checkout scripts repository to the runner
-        uses: actions/checkout@v3
-        with:
-          repository: "${{ github.repository_owner }}/keycloak-rel"
-          token: ${{ secrets.GH_TOKEN }}
-          path: keycloak-rel
-
       - name: Checkout Repository
         uses: actions/checkout@v3
         with:
           repository: '${{ inputs.gh-org }}/keycloak'
-          token: ${{ secrets.GH_TOKEN }}
           ref: ${{ inputs.tag }}
           path: keycloak
+
+      - name: Checkout scripts repository to the runner
+        uses: actions/checkout@v3
+        with:
+          repository: "${{ github.repository_owner }}/keycloak-rel"
+          path: keycloak-rel
 
       - name: Setup QEMU
         uses: docker/setup-qemu-action@v1.2.0
@@ -77,6 +78,66 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.tag }}-${{ inputs.respin }},enable=${{ inputs.tag != 'nightly' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ inputs.tag != 'nightly' }}
 
+      - name: Download Keycloak
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        working-directory: keycloak
+        run: |
+          ${{ github.workspace }}/keycloak-rel/.github/scripts/retry.sh "gh release download -R ${{ inputs.gh-org }}/keycloak -p keycloak-${{ inputs.version }}.tar.gz -D ./quarkus/container ${{ inputs.tag }}" 
+
+      - name: Build
+        uses: docker/build-push-action@v2.10.0
+        with:
+          context: ${{ github.workspace }}/keycloak/quarkus/container
+          platforms: linux/amd64,linux/arm64,linux/ppc64le
+          push: false
+          outputs: type=oci,dest=${{ github.workspace }}/keycloak-container.tar
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            KEYCLOAK_DIST=keycloak-${{ inputs.version }}.tar.gz
+            KEYCLOAK_VERSION=${{ inputs.version }}
+
+      - name: Upload container image
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-container
+          path: keycloak-container.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    # Runs on its own runner without registry credentials, so a compromised scanner cannot affect the release job.
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout scripts repository to the runner
+        uses: actions/checkout@v3
+        with:
+          repository: "${{ github.repository_owner }}/keycloak-rel"
+          path: keycloak-rel
+
+      - name: Download container image
+        uses: actions/download-artifact@v4
+        with:
+          name: keycloak-container
+
+      - name: Scan for secrets
+        run: |
+          ${{ github.workspace }}/keycloak-rel/.github/scripts/scan-secrets.sh keycloak-container.tar
+
+  release:
+    needs: [build, scan]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download container image
+        uses: actions/download-artifact@v4
+        with:
+          name: keycloak-container
+
       - name: Login to Quay
         uses: docker/login-action@v1.14.1
         with:
@@ -91,25 +152,14 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
-      - name: Download Keycloak
+      - name: Push
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
-        working-directory: keycloak
+          TAGS: ${{ needs.build.outputs.tags }}
         run: |
-          ${{ github.workspace }}/keycloak-rel/.github/scripts/retry.sh "gh release download -R ${{ inputs.gh-org }}/keycloak -p keycloak-${{ inputs.version }}.tar.gz -D ./quarkus/container ${{ inputs.tag }}" 
-
-      - name: Build and push
-        uses: docker/build-push-action@v2.10.0
-        with:
-          context: ${{ github.workspace }}/keycloak/quarkus/container
-          platforms: linux/amd64,linux/arm64,linux/ppc64le
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            KEYCLOAK_DIST=keycloak-${{ inputs.version }}.tar.gz
-            KEYCLOAK_VERSION=${{ inputs.version }}
+          for tag in $TAGS; do
+            skopeo copy --all oci-archive:keycloak-container.tar "docker://$tag"
+          done
 
       - name: Show Container Tags
         run: |
-          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo "${{ needs.build.outputs.tags }}" >> $GITHUB_STEP_SUMMARY

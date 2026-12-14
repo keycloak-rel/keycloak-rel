@@ -42,8 +42,13 @@ defaults:
     shell: bash
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    # Builds without registry credentials; the scan and the release use the archive built here.
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
 
     steps:
       - name: Setup Java
@@ -56,7 +61,6 @@ jobs:
         uses: actions/checkout@v3.0.0
         with:
           repository: '${{ inputs.gh-org }}/keycloak'
-          token: ${{ secrets.GH_TOKEN }}
           ref: ${{ inputs.tag }}
           path: keycloak
 
@@ -78,6 +82,82 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.tag }},enable=${{ inputs.tag != 'nightly' }}
             type=semver,pattern={{version}},value=${{ inputs.tag }}-${{ inputs.respin }},enable=${{ inputs.tag != 'nightly' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ inputs.tag != 'nightly' }}
+
+      - name: Build Operator
+        working-directory: keycloak
+        # hardcoded Quay.io image coordinates here are used only for building the K8s YAML resources (where we use Quay and not Docker Hub)
+        run: |
+          ./mvnw -B clean package \
+              -am -pl operator -Doperator \
+              -DskipTests \
+              -Dquarkus.container-image.image=quay.io/${{ inputs.quay-org }}/keycloak-operator:${{ inputs.tag }} \
+              -Dkc.operator.keycloak.image=quay.io/${{ inputs.quay-org }}/keycloak:${{ inputs.tag }}
+
+      - name: Build image
+        uses: docker/build-push-action@v5.3.0
+        with:
+          context: keycloak/operator
+          platforms: linux/amd64,linux/arm64,linux/ppc64le
+          push: false
+          outputs: type=oci,dest=${{ github.workspace }}/keycloak-operator-container.tar
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            KEYCLOAK_VERSION=${{ inputs.version }}
+
+      - name: Upload container image
+        uses: actions/upload-artifact@v4
+        with:
+          name: keycloak-operator-container
+          path: keycloak-operator-container.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+    # Runs on its own runner without registry credentials, so a compromised scanner cannot affect the release job.
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout scripts repository to the runner
+        uses: actions/checkout@v3
+        with:
+          repository: "${{ github.repository_owner }}/keycloak-rel"
+          path: keycloak-rel
+
+      - name: Download container image
+        uses: actions/download-artifact@v4
+        with:
+          name: keycloak-operator-container
+
+      - name: Scan for secrets
+        run: |
+          ${{ github.workspace }}/keycloak-rel/.github/scripts/scan-secrets.sh keycloak-operator-container.tar
+
+  release:
+    needs: [build, scan]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Checkout Repository
+        uses: actions/checkout@v3.0.0
+        with:
+          repository: '${{ inputs.gh-org }}/keycloak'
+          token: ${{ secrets.GH_TOKEN }}
+          ref: ${{ inputs.tag }}
+          path: keycloak
+
+      - name: Download container image
+        uses: actions/download-artifact@v4
+        with:
+          name: keycloak-operator-container
 
       - name: Login to Quay
         uses: docker/login-action@v1.14.1
@@ -103,16 +183,13 @@ jobs:
               -Dquarkus.container-image.image=quay.io/${{ inputs.quay-org }}/keycloak-operator:${{ inputs.tag }} \
               -Dkc.operator.keycloak.image=quay.io/${{ inputs.quay-org }}/keycloak:${{ inputs.tag }}
 
-      - name: Build image and push
-        uses: docker/build-push-action@v5.3.0
-        with:
-          context: keycloak/operator
-          platforms: linux/amd64,linux/arm64,linux/ppc64le
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            KEYCLOAK_VERSION=${{ inputs.version }}
+      - name: Push image
+        env:
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            skopeo copy --all oci-archive:keycloak-operator-container.tar "docker://$tag"
+          done
 
       - name: Install Yq
         working-directory: keycloak
@@ -182,4 +259,4 @@ jobs:
 
       - name: Show Container tags
         run: |
-          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo "${{ needs.build.outputs.tags }}" >> $GITHUB_STEP_SUMMARY

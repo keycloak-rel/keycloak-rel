@@ -66,7 +66,6 @@ jobs:
       version: 999.0.0-SNAPSHOT
       tag: nightly
     secrets:
-      GH_TOKEN: ${{ secrets.GH_TOKEN }}
       QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
       QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}

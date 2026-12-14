@@ -60,7 +60,6 @@ jobs:
       tag: ${{ github.event.inputs.version }}
       respin: ${{ needs.respin-number.outputs.respin }}
     secrets:
-      GH_TOKEN: ${{ secrets.GH_TOKEN }}
       QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
       QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
