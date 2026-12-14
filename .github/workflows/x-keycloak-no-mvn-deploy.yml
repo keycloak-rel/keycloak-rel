@@ -40,7 +40,7 @@ jobs:
         uses: actions/setup-java@v3
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 25
           server-id: keycloak-publish
           server-username: MAVEN_USERNAME
           server-password: MAVEN_PASSWORD

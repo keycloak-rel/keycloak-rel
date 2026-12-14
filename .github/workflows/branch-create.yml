@@ -57,7 +57,7 @@ jobs:
       uses: actions/setup-java@v3
       with:
         distribution: temurin
-        java-version: 17
+        java-version: 25
 
     - name: Create proto.lock and DB snapshot files
       run: ./mvnw install -DskipTests -am -pl model/infinispan,model/jpa,model/storage-private -DcommitProtoLockChanges=true -Pdb-snapshot
